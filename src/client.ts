@@ -800,7 +800,12 @@ let scrollSubscription: { dispose(): void } | null = null;
 let writeSubscription: { dispose(): void } | null = null;
 let touchScroll: TouchScroll | null = null;
 let touchFling = 0;
-let scrollRemainder = 0;
+// Signed pixels the rendered rows are offset from xterm's line-aligned buffer.
+// Positive follows a downward finger; kept under one cell so scrolling moves
+// pixels continuously while xterm still scrolls by whole lines.
+let scrollPixels = 0;
+let screenEl: HTMLElement | null = null;
+let cellHeightCache = 0;
 
 type WidthMode = "fit" | "wide";
 let widthMode: WidthMode = "wide";
@@ -1004,6 +1009,8 @@ function closeTerminal(): void {
   terminal?.dispose();
   terminal = null;
   terminalEl.replaceChildren();
+  screenEl = null;
+  invalidateTerminalMetrics();
   setTermEnabled(false);
   termInput.value = "";
   termInput.style.height = "auto";
@@ -1107,6 +1114,9 @@ function currentFitZoom(): number {
 }
 
 function applyZoom(scale: number, persist = true): void {
+  scrollPixels = 0;
+  setVisualOffset(0);
+  invalidateTerminalMetrics();
   const maxBefore = Math.max(1, termScroll.scrollHeight - termScroll.clientHeight);
   const ratio = termScroll.scrollTop / maxBefore;
   zoom = Math.max(0.25, Math.min(2, scale));
@@ -1156,13 +1166,15 @@ function cursorVisible(): boolean {
 }
 
 function updateJumpButton(): void {
-  jumpLatest.hidden = cursorVisible();
+  const hidden = cursorVisible();
+  if (jumpLatest.hidden !== hidden) jumpLatest.hidden = hidden;
 }
 
 function scrollTerminalToBottom(): void {
   followOutput = true;
   cancelFling();
-  scrollRemainder = 0;
+  scrollPixels = 0;
+  setVisualOffset(0);
   terminal?.scrollToBottom();
   requestAnimationFrame(() => {
     termScroll.scrollTop = termScroll.scrollHeight;
@@ -1175,7 +1187,8 @@ function scrollTerminalToCursor(): void {
   if (!terminal) return;
   followOutput = true;
   cancelFling();
-  scrollRemainder = 0;
+  scrollPixels = 0;
+  setVisualOffset(0);
   terminal.scrollToBottom();
   const cell = scrollCellHeight();
   const max = Math.max(0, termScroll.scrollHeight - termScroll.clientHeight);
@@ -1189,60 +1202,90 @@ function scrollTerminalToCursor(): void {
 }
 
 function scrollCellHeight(): number {
-  const screen = terminalEl.querySelector<HTMLElement>(".xterm-screen");
+  if (cellHeightCache > 0) return cellHeightCache;
   const rows = Math.max(1, terminal?.rows ?? 24);
-  return screen && screen.offsetHeight > 0
-    ? screen.getBoundingClientRect().height / rows
-    : 16;
+  cellHeightCache =
+    screenEl && screenEl.offsetHeight > 0
+      ? screenEl.getBoundingClientRect().height / rows
+      : 16;
+  return cellHeightCache;
+}
+
+let outerScrollMax = -1;
+
+function maxOuterScroll(): number {
+  if (outerScrollMax < 0) {
+    outerScrollMax = Math.max(
+      0,
+      termScroll.scrollHeight - termScroll.clientHeight,
+    );
+  }
+  return outerScrollMax;
+}
+
+function invalidateTerminalMetrics(): void {
+  cellHeightCache = 0;
+  outerScrollMax = -1;
+}
+
+function setVisualOffset(offset: number): void {
+  if (!screenEl) return;
+  let next = 0;
+  if (offset !== 0) {
+    const cell = scrollCellHeight();
+    next = Math.max(-cell, Math.min(cell, offset));
+  }
+  const transform = `translate3d(0, ${next.toFixed(2)}px, 0)`;
+  if (screenEl.style.transform !== transform) {
+    screenEl.style.transform = transform;
+  }
 }
 
 function scrollTerminalBy(moved: number): void {
   if (!terminal || moved === 0) return;
   const cell = scrollCellHeight();
-  if (moved > 0) {
-    // Finger down: reveal older lines. Pan the tall screen first, then xterm's
-    // scrollback above it.
-    const before = termScroll.scrollTop;
-    termScroll.scrollTop = Math.max(0, before - moved);
-    const rest = moved - (before - termScroll.scrollTop);
-    if (rest > 0) {
-      scrollRemainder -= rest;
-      const lines = Math.trunc(scrollRemainder / cell);
-      if (lines !== 0) {
-        scrollRemainder -= lines * cell;
-        terminal.scrollLines(lines);
-      }
-    }
-    return;
-  }
-  // Finger up: walk xterm back down to the live screen, then pan the rest.
-  const pixels = -moved;
   const buffer = terminal.buffer.active;
-  const available = Math.max(0, buffer.baseY - buffer.viewportY);
-  if (available > 0) {
-    scrollRemainder += pixels;
-    const lines = Math.min(available, Math.trunc(scrollRemainder / cell));
-    if (lines > 0) {
-      scrollRemainder -= lines * cell;
-      terminal.scrollLines(lines);
+  scrollPixels += moved;
+
+  if (scrollPixels > 0) {
+    // Finger down: reveal older lines. Pan the tall screen first, then offset
+    // the rendered rows by the fractional line, then step the scrollback.
+    const pan = Math.min(scrollPixels, termScroll.scrollTop);
+    if (pan > 0) {
+      termScroll.scrollTop -= pan;
+      scrollPixels -= pan;
     }
-    if (lines >= available) {
-      const rest = Math.max(0, scrollRemainder);
-      scrollRemainder = 0;
-      if (rest > 0) {
-        termScroll.scrollTop = Math.min(
-          termScroll.scrollHeight - termScroll.clientHeight,
-          termScroll.scrollTop + rest,
-        );
-      }
+    if (scrollPixels >= cell && buffer.viewportY > 0) {
+      const beforeY = buffer.viewportY;
+      terminal.scrollLines(-Math.floor(scrollPixels / cell));
+      scrollPixels -= (beforeY - buffer.viewportY) * cell;
     }
+    if (buffer.viewportY === 0 && termScroll.scrollTop === 0) {
+      scrollPixels = 0;
+    }
+    setVisualOffset(scrollPixels);
     return;
   }
-  scrollRemainder = 0;
-  termScroll.scrollTop = Math.min(
-    termScroll.scrollHeight - termScroll.clientHeight,
-    termScroll.scrollTop + pixels,
-  );
+
+  // Finger up: walk xterm back down to the live screen, then pan the rest.
+  const available = Math.max(0, buffer.baseY - buffer.viewportY);
+  if (available > 0 && -scrollPixels >= cell) {
+    const beforeY = buffer.viewportY;
+    terminal.scrollLines(Math.floor(-scrollPixels / cell));
+    scrollPixels += (buffer.viewportY - beforeY) * cell;
+  }
+  if (buffer.viewportY >= buffer.baseY) {
+    const max = maxOuterScroll();
+    if (termScroll.scrollTop < max) {
+      const pan = Math.min(-scrollPixels, max - termScroll.scrollTop);
+      if (pan > 0) {
+        termScroll.scrollTop += pan;
+        scrollPixels += pan;
+      }
+    }
+    if (termScroll.scrollTop >= max) scrollPixels = 0;
+  }
+  setVisualOffset(scrollPixels);
 }
 
 function cancelFling(): void {
@@ -1254,16 +1297,23 @@ function cancelFling(): void {
 
 function stopTouchScroll(): void {
   touchScroll = null;
-  scrollRemainder = 0;
+  scrollPixels = 0;
+  setVisualOffset(0);
   cancelFling();
 }
 
 function flingTerminal(velocity: number): void {
-  if (!terminal || Math.abs(velocity) < 0.05) return;
+  if (!terminal || Math.abs(velocity) < 0.05) {
+    settleScroll();
+    return;
+  }
   let speed = velocity;
   const step = (): void => {
     touchFling = 0;
-    if (!terminal || Math.abs(speed) < 0.02) return;
+    if (!terminal || Math.abs(speed) < 0.02) {
+      settleScroll();
+      return;
+    }
     scrollTerminalBy(speed * 16);
     speed *= 0.94;
     touchFling = requestAnimationFrame(step);
@@ -1271,15 +1321,26 @@ function flingTerminal(velocity: number): void {
   touchFling = requestAnimationFrame(step);
 }
 
+// Rest on a whole line once the finger lifts, like a terminal scroll should.
+function settleScroll(): void {
+  if (!terminal || scrollPixels === 0) return;
+  const cell = scrollCellHeight();
+  const lines = Math.round(scrollPixels / cell);
+  scrollPixels = 0;
+  if (lines !== 0) terminal.scrollLines(-lines);
+  setVisualOffset(0);
+}
+
 function onTouchStart(event: TouchEvent): void {
-  stopTouchScroll();
+  cancelFling();
+  touchScroll = null;
   const target = event.target;
+  if (!terminal || event.touches.length !== 1) return;
   if (
-    !terminal ||
-    event.touches.length !== 1 ||
-    (target instanceof Element &&
-      target.closest(".xterm-scrollable-element > .scrollbar"))
+    target instanceof Element &&
+    target.closest(".xterm-scrollable-element > .scrollbar")
   ) {
+    settleScroll();
     return;
   }
   const selection = window.getSelection();
@@ -1325,7 +1386,15 @@ function onTouchEnd(event: TouchEvent): void {
   if (!touchScroll) return;
   const { dragging, velocity, lastAt } = touchScroll;
   touchScroll = null;
-  if (dragging && event.timeStamp - lastAt < 80) flingTerminal(velocity);
+  if (!dragging) {
+    settleScroll();
+    return;
+  }
+  if (event.timeStamp - lastAt < 80 && Math.abs(velocity) >= 0.05) {
+    flingTerminal(velocity);
+  } else {
+    settleScroll();
+  }
 }
 
 function initialScroll(): boolean {
@@ -1346,6 +1415,8 @@ function initialScroll(): boolean {
     return false;
   }
   if (last < terminal.rows * 0.5) {
+    scrollPixels = 0;
+    setVisualOffset(0);
     termScroll.scrollTop = first * scrollCellHeight();
     followOutput = atLiveEdge();
     updateJumpButton();
@@ -1387,6 +1458,8 @@ function initTerminal(cols: number, rows: number): void {
   stopTouchScroll();
   terminal?.dispose();
   terminalEl.replaceChildren();
+  screenEl = null;
+  invalidateTerminalMetrics();
   followOutput = true;
   initialScrollDone = false;
   window.clearTimeout(initialScrollTimer);
@@ -1417,6 +1490,10 @@ function initTerminal(cols: number, rows: number): void {
   });
 
   terminal.open(terminalEl);
+  screenEl = terminalEl.querySelector<HTMLElement>(".xterm-screen");
+  invalidateTerminalMetrics();
+  scrollPixels = 0;
+  setVisualOffset(0);
   scrollSubscription = terminal.onScroll(() => {
     followOutput = atLiveEdge();
     updateJumpButton();
@@ -1558,7 +1635,7 @@ async function showFinalOutput(id: string): Promise<void> {
     setTermEnabled(false);
     terminal?.reset();
     terminal?.write(text.replace(/\n/g, "\r\n"), () => {
-      scrollTerminalToBottom();
+      if (followOutput) scrollTerminalToBottom();
     });
   } catch {}
 }
@@ -1711,7 +1788,14 @@ function wireEvents(): void {
   termScroll.addEventListener("touchstart", onTouchStart, { passive: true });
   termScroll.addEventListener("touchmove", onTouchMove, { passive: false });
   termScroll.addEventListener("touchend", onTouchEnd, { passive: true });
-  termScroll.addEventListener("touchcancel", stopTouchScroll, { passive: true });
+  termScroll.addEventListener(
+    "touchcancel",
+    () => {
+      settleScroll();
+      stopTouchScroll();
+    },
+    { passive: true },
+  );
 
   jumpLatest.addEventListener("click", () => scrollTerminalToCursor());
 
@@ -1766,6 +1850,7 @@ function wireEvents(): void {
 
   window.addEventListener("resize", () => {
     if (currentView === "terminal") {
+      invalidateTerminalMetrics();
       updateJumpButton();
       scheduleRefit();
     }

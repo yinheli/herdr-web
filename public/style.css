@@ -917,7 +917,9 @@ code {
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
-  -webkit-overflow-scrolling: touch;
+  /* Vertical panning is driven by touch handlers so a swipe can reach
+     xterm's scrollback; keep horizontal panning native. */
+  touch-action: pan-x pinch-zoom;
   background: #0b0e14;
 }
 
@@ -937,6 +939,12 @@ code {
 .terminal .xterm-viewport,
 .terminal .xterm-scrollable-element {
   pointer-events: auto !important;
+}
+
+/* The rows are translated by a sub-line offset while touch scrolling; clip it
+   here so the transform cannot grow the outer scroll range. */
+.terminal .xterm-scrollable-element {
+  overflow: hidden;
 }
 
 .terminal .xterm-viewport {

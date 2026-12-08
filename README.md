@@ -47,7 +47,8 @@ Home Screen. The service worker caches the shell; API calls are always live.
   uses the phone's native keyboard and IME; there is no app-level autocomplete
   that could capture secrets.
 - **Terminal** — the exact xterm.js screen, with native selection and copy,
-  Fit/Zoom, and a key bar (Esc, Tab, Ctrl+C, Enter, arrows, y/n). When the
+  pixel-smooth touch scrolling through scrollback, Fit/Zoom, and a key bar
+  (Esc, Tab, Ctrl+C, Enter, arrows, y/n). When the
   agent's layout is wider or taller than the screen, the view fits the agent
   to the viewport; **Wide** restores its original layout for diagrams and
   other wide output. Fitting is a normal resize of the shared terminal, so the
