@@ -1,9 +1,9 @@
-const VERSION = "herdr-v8";
+const VERSION = "herdr-v9";
 const SHELL = [
   "/",
   "/index.html",
-  "/app.js?v=8",
-  "/style.css?v=8",
+  "/app.js?v=9",
+  "/style.css?v=9",
   "/xterm.css",
   "/fonts/herdr-mono.woff2",
   "/manifest.webmanifest",
