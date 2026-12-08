@@ -537,11 +537,11 @@ code {
   -webkit-user-select: none;
   user-select: none;
   transition: transform 0.18s ease, background 0.15s ease;
-  will-change: transform;
 }
 
 .agent-row.is-swiping .row {
   transition: none;
+  will-change: transform;
 }
 
 .agent-row.swiping-right .row {
@@ -915,11 +915,12 @@ code {
 .term-scroll {
   flex: 1 1 auto;
   min-height: 0;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
   overscroll-behavior: contain;
-  /* Vertical panning is driven by touch handlers so a swipe can reach
-     xterm's scrollback; keep horizontal panning native. */
-  touch-action: pan-x pinch-zoom;
+  /* One-finger panning is driven by touch handlers so a swipe can reach
+     xterm's scrollback; pinch zoom stays native. */
+  touch-action: pinch-zoom;
   background: #0b0e14;
 }
 
@@ -959,6 +960,7 @@ code {
 
 .terminal .xterm-screen {
   background: transparent;
+  will-change: transform;
 }
 
 

@@ -112,6 +112,7 @@ const inboxSummary = byId<HTMLElement>("inbox-summary");
 const liveDot = byId<HTMLElement>("live-dot");
 const searchInput = byId<HTMLInputElement>("search");
 const searchClear = byId<HTMLButtonElement>("search-clear");
+const inboxScroll = byId<HTMLElement>("inbox-scroll");
 const inboxList = byId<HTMLElement>("inbox-list");
 const inboxEmpty = byId<HTMLElement>("inbox-empty");
 const emptyTitle = byId<HTMLElement>("empty-title");
@@ -191,6 +192,9 @@ let lastListAt = 0;
 let listLoading = false;
 let listTimer: number | undefined;
 let listFailures = 0;
+let inboxScrolling = false;
+let inboxRenderPending = false;
+let inboxIdleTimer: number | undefined;
 let connectionOk = true;
 let searchQuery = "";
 let toastTimer: number | undefined;
@@ -344,7 +348,21 @@ function updateInboxSummary(): void {
     : "Offline · showing last sync";
 }
 
+function noteInboxScroll(): void {
+  inboxScrolling = true;
+  window.clearTimeout(inboxIdleTimer);
+  inboxIdleTimer = window.setTimeout(() => {
+    inboxScrolling = false;
+    if (inboxRenderPending && currentView === "inbox") {
+      inboxRenderPending = false;
+      renderInbox();
+    }
+  }, 220);
+}
+
 function renderInbox(): void {
+  inboxRenderPending = false;
+  const scrollTop = inboxScroll.scrollTop;
   const query = searchQuery.trim().toLowerCase();
   const visible = lastList.filter((info) => {
     if (!query) return true;
@@ -378,6 +396,7 @@ function renderInbox(): void {
       emptyTitle.textContent = "Nothing here";
       emptyText.textContent = "Your pinned and live agents will appear here.";
     }
+    inboxScroll.scrollTop = scrollTop;
     return;
   }
 
@@ -390,6 +409,7 @@ function renderInbox(): void {
     const items = visible.filter((info) => !pins.has(info.id) && group.match(info));
     if (items.length) inboxList.append(section(group.title, items));
   }
+  inboxScroll.scrollTop = scrollTop;
 }
 
 function section(title: string, items: TerminalInfo[]): HTMLElement {
@@ -571,21 +591,23 @@ async function loadInbox(initial = false): Promise<boolean> {
           info.cwd,
           info.where,
           info.status,
-          info.state,
-          info.turn,
+          // The row only uses the turn to mark finished work unread.
+          info.status === "done" ? info.turn : 0,
         ].join("\u0000"),
       )
       .join("\u0001");
     if (key !== lastListKey || initial) {
       lastListKey = key;
-      renderInbox();
+      if (!initial && inboxScrolling) inboxRenderPending = true;
+      else renderInbox();
     }
     return true;
   } catch (error) {
     if (error instanceof AuthError) return false;
     listFailures += 1;
     setConnection(false);
-    renderInbox();
+    if (inboxScrolling) inboxRenderPending = true;
+    else renderInbox();
     return true;
   } finally {
     listLoading = false;
@@ -629,6 +651,10 @@ function showInbox(): void {
   if (currentTerminalId) closeTerminal();
   showView("inbox");
   setRoute("#/");
+  if (inboxRenderPending) {
+    inboxRenderPending = false;
+    renderInbox();
+  }
   void loadInbox();
   scheduleList();
 }
@@ -800,10 +826,14 @@ let scrollSubscription: { dispose(): void } | null = null;
 let writeSubscription: { dispose(): void } | null = null;
 let touchScroll: TouchScroll | null = null;
 let touchFling = 0;
+let touchFlingX = 0;
 // Signed pixels the rendered rows are offset from xterm's line-aligned buffer.
 // Positive follows a downward finger; kept under one cell so scrolling moves
 // pixels continuously while xterm still scrolls by whole lines.
 let scrollPixels = 0;
+// Pixels the screen is shifted left in wide layouts. Like scrollPixels this is
+// a transform, so the clipped screen can pan without native horizontal scroll.
+let scrollX = 0;
 let screenEl: HTMLElement | null = null;
 let cellHeightCache = 0;
 
@@ -819,10 +849,12 @@ let ignoreDetailSizeUntil = 0;
 interface TouchScroll {
   startX: number;
   startY: number;
+  lastX: number;
   lastY: number;
   lastAt: number;
   velocity: number;
-  dragging: boolean;
+  velocityX: number;
+  axis: "x" | "y" | null;
 }
 
 function termCellMetrics(): { width: number; height: number } {
@@ -1010,6 +1042,7 @@ function closeTerminal(): void {
   terminal = null;
   terminalEl.replaceChildren();
   screenEl = null;
+  scrollX = 0;
   invalidateTerminalMetrics();
   setTermEnabled(false);
   termInput.value = "";
@@ -1039,6 +1072,9 @@ function startTermDetail(id: string): void {
       updateTerminalHeader(data.terminal);
       if (
         widthMode === "wide" &&
+        !touchScroll &&
+        !touchFling &&
+        !touchFlingX &&
         Date.now() >= ignoreDetailSizeUntil &&
         terminal &&
         data.terminal.state === "live" &&
@@ -1115,7 +1151,8 @@ function currentFitZoom(): number {
 
 function applyZoom(scale: number, persist = true): void {
   scrollPixels = 0;
-  setVisualOffset(0);
+  scrollX = 0;
+  applyScreenTransform();
   invalidateTerminalMetrics();
   const maxBefore = Math.max(1, termScroll.scrollHeight - termScroll.clientHeight);
   const ratio = termScroll.scrollTop / maxBefore;
@@ -1174,7 +1211,7 @@ function scrollTerminalToBottom(): void {
   followOutput = true;
   cancelFling();
   scrollPixels = 0;
-  setVisualOffset(0);
+  applyScreenTransform();
   terminal?.scrollToBottom();
   requestAnimationFrame(() => {
     termScroll.scrollTop = termScroll.scrollHeight;
@@ -1188,7 +1225,7 @@ function scrollTerminalToCursor(): void {
   followOutput = true;
   cancelFling();
   scrollPixels = 0;
-  setVisualOffset(0);
+  applyScreenTransform();
   terminal.scrollToBottom();
   const cell = scrollCellHeight();
   const max = Math.max(0, termScroll.scrollHeight - termScroll.clientHeight);
@@ -1212,6 +1249,7 @@ function scrollCellHeight(): number {
 }
 
 let outerScrollMax = -1;
+let horizontalScrollMax = -1;
 
 function maxOuterScroll(): number {
   if (outerScrollMax < 0) {
@@ -1226,16 +1264,29 @@ function maxOuterScroll(): number {
 function invalidateTerminalMetrics(): void {
   cellHeightCache = 0;
   outerScrollMax = -1;
+  horizontalScrollMax = -1;
 }
 
-function setVisualOffset(offset: number): void {
-  if (!screenEl) return;
-  let next = 0;
-  if (offset !== 0) {
-    const cell = scrollCellHeight();
-    next = Math.max(-cell, Math.min(cell, offset));
+function maxHorizontalScroll(): number {
+  if (horizontalScrollMax < 0) {
+    horizontalScrollMax = Math.max(
+      0,
+      (screenEl ? screenEl.getBoundingClientRect().width : 0) -
+        termScroll.clientWidth,
+    );
   }
-  const transform = `translate3d(0, ${next.toFixed(2)}px, 0)`;
+  return horizontalScrollMax;
+}
+
+function applyScreenTransform(): void {
+  if (!screenEl) return;
+  let y = 0;
+  if (scrollPixels !== 0) {
+    const cell = scrollCellHeight();
+    y = Math.max(-cell, Math.min(cell, scrollPixels));
+  }
+  scrollX = Math.max(0, Math.min(maxHorizontalScroll(), scrollX));
+  const transform = `translate3d(${(-scrollX).toFixed(2)}px, ${y.toFixed(2)}px, 0)`;
   if (screenEl.style.transform !== transform) {
     screenEl.style.transform = transform;
   }
@@ -1263,7 +1314,7 @@ function scrollTerminalBy(moved: number): void {
     if (buffer.viewportY === 0 && termScroll.scrollTop === 0) {
       scrollPixels = 0;
     }
-    setVisualOffset(scrollPixels);
+    applyScreenTransform();
     return;
   }
 
@@ -1285,7 +1336,7 @@ function scrollTerminalBy(moved: number): void {
     }
     if (termScroll.scrollTop >= max) scrollPixels = 0;
   }
-  setVisualOffset(scrollPixels);
+  applyScreenTransform();
 }
 
 function cancelFling(): void {
@@ -1293,27 +1344,25 @@ function cancelFling(): void {
     cancelAnimationFrame(touchFling);
     touchFling = 0;
   }
+  if (touchFlingX) {
+    cancelAnimationFrame(touchFlingX);
+    touchFlingX = 0;
+  }
 }
 
 function stopTouchScroll(): void {
   touchScroll = null;
   scrollPixels = 0;
-  setVisualOffset(0);
+  applyScreenTransform();
   cancelFling();
 }
 
 function flingTerminal(velocity: number): void {
-  if (!terminal || Math.abs(velocity) < 0.05) {
-    settleScroll();
-    return;
-  }
+  if (!terminal || Math.abs(velocity) < 0.05) return;
   let speed = velocity;
   const step = (): void => {
     touchFling = 0;
-    if (!terminal || Math.abs(speed) < 0.02) {
-      settleScroll();
-      return;
-    }
+    if (!terminal || Math.abs(speed) < 0.02) return;
     scrollTerminalBy(speed * 16);
     speed *= 0.94;
     touchFling = requestAnimationFrame(step);
@@ -1321,14 +1370,22 @@ function flingTerminal(velocity: number): void {
   touchFling = requestAnimationFrame(step);
 }
 
-// Rest on a whole line once the finger lifts, like a terminal scroll should.
-function settleScroll(): void {
-  if (!terminal || scrollPixels === 0) return;
-  const cell = scrollCellHeight();
-  const lines = Math.round(scrollPixels / cell);
-  scrollPixels = 0;
-  if (lines !== 0) terminal.scrollLines(-lines);
-  setVisualOffset(0);
+function flingHorizontal(velocity: number): void {
+  if (!terminal || Math.abs(velocity) < 0.05) return;
+  let speed = velocity;
+  const step = (): void => {
+    touchFlingX = 0;
+    if (!terminal || Math.abs(speed) < 0.02) return;
+    const max = maxHorizontalScroll();
+    const next = Math.max(0, Math.min(max, scrollX - speed * 16));
+    const applied = next - scrollX;
+    scrollX = next;
+    applyScreenTransform();
+    if (Math.abs(applied) < 0.5) return;
+    speed *= 0.94;
+    touchFlingX = requestAnimationFrame(step);
+  };
+  touchFlingX = requestAnimationFrame(step);
 }
 
 function onTouchStart(event: TouchEvent): void {
@@ -1340,7 +1397,7 @@ function onTouchStart(event: TouchEvent): void {
     target instanceof Element &&
     target.closest(".xterm-scrollable-element > .scrollbar")
   ) {
-    settleScroll();
+    stopTouchScroll();
     return;
   }
   const selection = window.getSelection();
@@ -1349,11 +1406,15 @@ function onTouchStart(event: TouchEvent): void {
   touchScroll = {
     startX: touch.clientX,
     startY: touch.clientY,
+    lastX: touch.clientX,
     lastY: touch.clientY,
     lastAt: event.timeStamp,
     velocity: 0,
-    dragging: false,
+    velocityX: 0,
+    axis: null,
   };
+  // Do not let streaming output scroll the buffer under the finger.
+  followOutput = false;
 }
 
 function onTouchMove(event: TouchEvent): void {
@@ -1362,38 +1423,51 @@ function onTouchMove(event: TouchEvent): void {
     touchScroll = null;
     return;
   }
+  const scroll = touchScroll;
   const touch = event.touches[0];
-  const dy = touch.clientY - touchScroll.startY;
-  const dx = touch.clientX - touchScroll.startX;
-  if (!touchScroll.dragging) {
-    if (Math.abs(dy) < 8) return;
-    if (Math.abs(dy) <= Math.abs(dx)) {
-      touchScroll = null;
-      return;
-    }
-    touchScroll.dragging = true;
+  const totalX = touch.clientX - scroll.startX;
+  const totalY = touch.clientY - scroll.startY;
+
+  if (!scroll.axis) {
+    // iOS decides on a native scroll/zoom as soon as the finger moves; stop it
+    // on the first move so the rest of the gesture stays ours and cancelable.
+    if (event.cancelable) event.preventDefault();
+    if (Math.abs(totalY) < 6 && Math.abs(totalX) < 6) return;
+    scroll.axis = Math.abs(totalY) >= Math.abs(totalX) ? "y" : "x";
+  } else if (event.cancelable) {
+    event.preventDefault();
   }
-  event.preventDefault();
-  const moved = touch.clientY - touchScroll.lastY;
-  const elapsed = Math.max(1, event.timeStamp - touchScroll.lastAt);
-  touchScroll.velocity = touchScroll.velocity * 0.6 + (moved / elapsed) * 0.4;
-  touchScroll.lastY = touch.clientY;
-  touchScroll.lastAt = event.timeStamp;
-  scrollTerminalBy(moved);
+
+  const elapsed = Math.max(1, event.timeStamp - scroll.lastAt);
+  scroll.lastAt = event.timeStamp;
+  if (scroll.axis === "y") {
+    const moved = touch.clientY - scroll.lastY;
+    scroll.velocity = scroll.velocity * 0.6 + (moved / elapsed) * 0.4;
+    scroll.lastY = touch.clientY;
+    scrollTerminalBy(moved);
+    return;
+  }
+  const moved = touch.clientX - scroll.lastX;
+  scroll.velocityX = scroll.velocityX * 0.6 + (moved / elapsed) * 0.4;
+  scroll.lastX = touch.clientX;
+  scrollX = Math.max(
+    0,
+    Math.min(maxHorizontalScroll(), scrollX - moved),
+  );
+  applyScreenTransform();
 }
 
 function onTouchEnd(event: TouchEvent): void {
+  followOutput = atLiveEdge();
+  updateJumpButton();
   if (!touchScroll) return;
-  const { dragging, velocity, lastAt } = touchScroll;
+  const { axis, velocity, velocityX, lastAt } = touchScroll;
   touchScroll = null;
-  if (!dragging) {
-    settleScroll();
-    return;
-  }
-  if (event.timeStamp - lastAt < 80 && Math.abs(velocity) >= 0.05) {
+  if (!axis || event.timeStamp - lastAt >= 80) return;
+  if (axis === "y" && Math.abs(velocity) >= 0.05) {
     flingTerminal(velocity);
-  } else {
-    settleScroll();
+  } else if (axis === "x" && Math.abs(velocityX) >= 0.05) {
+    flingHorizontal(velocityX);
   }
 }
 
@@ -1416,7 +1490,7 @@ function initialScroll(): boolean {
   }
   if (last < terminal.rows * 0.5) {
     scrollPixels = 0;
-    setVisualOffset(0);
+    applyScreenTransform();
     termScroll.scrollTop = first * scrollCellHeight();
     followOutput = atLiveEdge();
     updateJumpButton();
@@ -1493,7 +1567,8 @@ function initTerminal(cols: number, rows: number): void {
   screenEl = terminalEl.querySelector<HTMLElement>(".xterm-screen");
   invalidateTerminalMetrics();
   scrollPixels = 0;
-  setVisualOffset(0);
+  scrollX = 0;
+  applyScreenTransform();
   scrollSubscription = terminal.onScroll(() => {
     followOutput = atLiveEdge();
     updateJumpButton();
@@ -1683,14 +1758,33 @@ async function promptInstall(): Promise<void> {
 
 function registerSW(): void {
   if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
+  // A new worker claims the page after an update; reload once so the phone
+  // actually runs the new app.js instead of the previous one.
+  const hadController = Boolean(navigator.serviceWorker.controller);
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (hadController) window.location.reload();
+  });
   navigator.serviceWorker.register("/sw.js").catch(() => {});
+}
+
+function webVersion(): string {
+  const script = document.querySelector<HTMLScriptElement>(
+    'script[src*="/app.js"]',
+  );
+  return script?.src.match(/[?&]v=([^&]+)/)?.[1] ?? "";
 }
 
 async function loadHealth(): Promise<void> {
   try {
     const data = await api<{ ok: boolean; hc: string }>("/api/health");
     hcVersion = data.hc || "";
-    settingsVersion.textContent = hcVersion ? `hc ${hcVersion}` : "";
+    const web = webVersion();
+    settingsVersion.textContent = [
+      hcVersion ? `hc ${hcVersion}` : "",
+      web ? `web v${web}` : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
   } catch {}
 }
 
@@ -1764,6 +1858,16 @@ function wireEvents(): void {
     showToast("Open this address with HTTPS, then add it to your home screen.", 5000);
   });
 
+  for (const type of [
+    "scroll",
+    "touchstart",
+    "touchend",
+    "pointerdown",
+    "pointerup",
+  ] as const) {
+    inboxScroll.addEventListener(type, noteInboxScroll, { passive: true });
+  }
+
   searchInput.addEventListener("input", updateSearch);
   searchClear.addEventListener("click", () => {
     searchInput.value = "";
@@ -1785,14 +1889,29 @@ function wireEvents(): void {
 
   // xterm only scrolls its buffer for wheel events; a phone swipe has to drive
   // the scrollback itself.
+  // Native horizontal scrolling is clipped; keep trackpads working.
+  termScroll.addEventListener(
+    "wheel",
+    (event) => {
+      if (!terminal || event.deltaX === 0) return;
+      const max = maxHorizontalScroll();
+      if (max <= 0) return;
+      event.preventDefault();
+      scrollX = Math.max(0, Math.min(max, scrollX + event.deltaX));
+      applyScreenTransform();
+    },
+    { passive: false },
+  );
+
   termScroll.addEventListener("touchstart", onTouchStart, { passive: true });
   termScroll.addEventListener("touchmove", onTouchMove, { passive: false });
   termScroll.addEventListener("touchend", onTouchEnd, { passive: true });
   termScroll.addEventListener(
     "touchcancel",
     () => {
-      settleScroll();
       stopTouchScroll();
+      followOutput = atLiveEdge();
+      updateJumpButton();
     },
     { passive: true },
   );
@@ -1851,6 +1970,7 @@ function wireEvents(): void {
   window.addEventListener("resize", () => {
     if (currentView === "terminal") {
       invalidateTerminalMetrics();
+      applyScreenTransform();
       updateJumpButton();
       scheduleRefit();
     }
