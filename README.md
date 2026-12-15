@@ -16,9 +16,25 @@ bun install
 bun run start
 ```
 
-On first start a password is generated at `~/.config/herdr-web/password`
-(mode 0600) and printed with the LAN addresses. Open one on the phone and tap
-Pair once.
+`start` builds the frontend with Vite into `dist/` and serves it from the Bun
+API server. On first start a password is generated at
+`~/.config/herdr-web/password` (mode 0600) and printed with the LAN addresses.
+Open one on the phone and tap Pair once.
+
+For frontend work with hot reload:
+
+```sh
+bun run dev
+```
+
+This runs the Bun API on `:8787` and the Vite dev server on `:5173` (proxying
+`/api` to the API). Open `http://<LAN-IP>:5173` on the phone. The production
+build emits content-hashed assets and generates `dist/sw.js` with the matching
+cache list, so there is no manual version bump to remember.
+
+Frontend source lives in `src/client/` (`main.ts`, `inbox.ts`, `terminal.ts`,
+`settings.ts`, plus small `api` / `dom` / `format` / `types` modules);
+styles are imported through Vite from `src/client/style.css`.
 
 Set a stable password if you like:
 
@@ -46,14 +62,18 @@ Home Screen. The service worker caches the shell; API calls are always live.
 - **Composer** — write a reply or command; it is sent as one paste + Enter. It
   uses the phone's native keyboard and IME; there is no app-level autocomplete
   that could capture secrets.
-- **Terminal** — the exact xterm.js screen, with native selection and copy,
-  pixel-smooth touch scrolling through scrollback, Fit/Zoom, and a key bar
-  (Esc, Tab, Ctrl+C, Enter, arrows, y/n). When the
-  agent's layout is wider or taller than the screen, the view fits the agent
-  to the viewport; **Wide** restores its original layout for diagrams and
-  other wide output. Fitting is a normal resize of the shared terminal, so the
-  agent lays itself out for the phone while this view is open; leaving the
-  view restores its previous size.
+- **Terminal** — the exact xterm.js screen, Fit/Zoom, and a key bar
+  (Esc, Tab, Ctrl+C, Enter, arrows, y/n). The terminal view is one native
+  scroll container, so swiping and wheeling use the browser's own physics.
+  In normal buffers, everything scrolled out of view is kept as real DOM
+  history above the live screen, with selection and copy. Full-screen agents
+  pin the live screen and use the same native scroll gesture to drive the
+  app's own scrollable viewport with wheel reports. When the agent's layout is
+  wider or taller than the screen, the view fits the agent to the viewport;
+  **Wide** restores its original layout for diagrams and other wide output.
+  Fitting is a normal resize of the shared terminal, so the agent lays itself
+  out for the phone while this view is open; leaving the view restores its
+  previous size.
 - **Pair once** — the session cookie and hashed session store last a year and
   are written to `~/.config/herdr-web/sessions.json`, so a phone stays paired
   across server restarts.
@@ -82,7 +102,7 @@ Home Screen. The service worker caches the shell; API calls are always live.
 
 ```sh
 bun run check      # TypeScript
-bun run build      # public/app.js + xterm.css
+bun run build      # Vite bundle into dist/ + generated service worker
 bun test           # unit and HTTP integration tests (fake hc)
 bun run smoke      # auth, list, SSE, send/keys, PWA assets (real server + hc)
 ```

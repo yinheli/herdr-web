@@ -915,16 +915,67 @@ code {
 .term-scroll {
   flex: 1 1 auto;
   min-height: 0;
-  overflow-y: auto;
-  overflow-x: hidden;
+  /* Native scrolling, like a web page: the browser owns touch physics and
+     momentum. In normal buffers the history DOM sits above the live screen;
+     full-screen apps pin the live screen and use a virtual scroll runway whose
+     scroll events are forwarded to the app as wheel reports. */
+  overflow: auto;
   overscroll-behavior: contain;
-  /* One-finger panning is driven by touch handlers so a swipe can reach
-     xterm's scrollback; pinch zoom stays native. */
-  touch-action: pinch-zoom;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-x pan-y pinch-zoom;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
   background: #0b0e14;
 }
 
+.term-scroll::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.term-scroll.app-scroll .terminal {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+
+.term-scroll.app-scroll .term-history {
+  display: none;
+}
+
+.term-vscroll {
+  height: 4000px;
+  pointer-events: none;
+}
+
+.term-history {
+  padding: 10px 12px 2px;
+  color: var(--fg);
+  font-family: 'Herdr Mono', ui-monospace, monospace;
+  font-size: 12.5px;
+  line-height: 1.45;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.term-history:empty {
+  padding: 0;
+}
+
+.term-history-chunk {
+  margin: 0;
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .terminal {
+  /* At least one viewport tall, so at the bottom of the scroll container the
+     live terminal fills the screen and the history sits above it. Wide
+     layouts grow past the viewport and pan natively horizontally. */
+  width: max-content;
+  min-width: 100%;
   min-height: 100%;
 }
 
@@ -949,9 +1000,19 @@ code {
 }
 
 .terminal .xterm-viewport {
-  overflow-y: auto !important;
-  overflow-x: hidden !important;
+  /* Empty legacy layer in xterm 6; keep it from becoming a second scroller. */
+  overflow: hidden !important;
   background: transparent !important;
+}
+
+/* xterm draws its own scrollbar track and slider inside the terminal. Two
+   scrollbars in one view is what made a swipe land in the wrong container. */
+.terminal .xterm-scrollable-element > .scrollbar {
+  display: none !important;
+}
+
+.term-scroll::-webkit-scrollbar {
+  display: none;
 }
 
 .terminal .xterm-helper-textarea {
@@ -960,7 +1021,28 @@ code {
 
 .terminal .xterm-screen {
   background: transparent;
-  will-change: transform;
+}
+
+/* Enabled with ?diag: live gesture counters for debugging a phone where
+   scrolling does not respond. */
+.diag {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 99;
+  margin: 0;
+  padding: 6px 8px calc(6px + var(--safe-bottom));
+  background: rgba(0, 0, 0, 0.86);
+  color: #9ece6a;
+  font: 10px/1.4 ui-monospace, monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+  pointer-events: none;
+}
+
+.diag[hidden] {
+  display: none;
 }
 
 

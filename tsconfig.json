@@ -4,12 +4,17 @@
     "module": "ESNext",
     "moduleResolution": "bundler",
     "lib": ["ES2024", "DOM", "DOM.Iterable"],
-    "types": ["bun"],
+    "types": ["bun", "vite/client"],
     "strict": true,
     "skipLibCheck": true,
     "noEmit": true,
     "allowImportingTsExtensions": true,
     "resolveJsonModule": true
   },
-  "include": ["src", "scripts", "test", "build.ts"]
+  "include": ["src", "scripts", "test", "vite.config.ts"],
+  "exclude": [
+    "scripts/touch-probe.ts",
+    "scripts/e2e-scroll.ts",
+    "scripts/firefox-probe.ts"
+  ]
 }

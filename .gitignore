@@ -1,6 +1,4 @@
 node_modules/
-public/app.js
-public/app.js.map
-public/xterm.css
+dist/
 .DS_Store
 *.log

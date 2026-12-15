@@ -1,5 +1,5 @@
 import { networkInterfaces } from "node:os";
-import { join } from "node:path";
+import { extname, resolve, sep } from "node:path";
 import {
   checkPassword,
   clearFailures,
@@ -36,7 +36,7 @@ const SECURE_COOKIES =
   process.env.HERDR_WEB_SECURE_COOKIE === "1";
 const ALLOWED_ORIGIN = process.env.HERDR_WEB_ALLOWED_ORIGIN || "";
 const TRUST_PROXY = process.env.HERDR_WEB_TRUST_PROXY === "1";
-const PUBLIC_DIR = join(import.meta.dir, "..", "public");
+const DIST_DIR = resolve(import.meta.dir, "..", "dist");
 
 if (Boolean(TLS_CERT) !== Boolean(TLS_KEY)) {
   console.error("Set both TLS_CERT and TLS_KEY, or neither.");
@@ -58,6 +58,9 @@ interface LiveStream {
   id: string;
   token: string | null;
   close: () => void;
+  // Raw bytes into the attached pty: mouse wheel reports and arrow keys from
+  // touch scrolling a full-screen app, not whole-page key presses.
+  write: (data: Uint8Array) => boolean;
 }
 
 const liveStreams = new Set<LiveStream>();
@@ -82,32 +85,16 @@ const SECURITY_HEADERS: Record<string, string> = {
   ].join("; "),
 };
 
-interface StaticEntry {
-  file: string;
-  type: string;
-}
-
-const STATIC: Record<string, StaticEntry> = {
-  "/": { file: "index.html", type: "text/html; charset=utf-8" },
-  "/index.html": { file: "index.html", type: "text/html; charset=utf-8" },
-  "/app.js": { file: "app.js", type: "text/javascript; charset=utf-8" },
-  "/sw.js": { file: "sw.js", type: "text/javascript; charset=utf-8" },
-  "/style.css": { file: "style.css", type: "text/css; charset=utf-8" },
-  "/xterm.css": { file: "xterm.css", type: "text/css; charset=utf-8" },
-  "/fonts/herdr-mono.woff2": {
-    file: "fonts/herdr-mono.woff2",
-    type: "font/woff2",
-  },
-  "/fonts/OFL.txt": { file: "fonts/OFL.txt", type: "text/plain; charset=utf-8" },
-  "/manifest.webmanifest": {
-    file: "manifest.webmanifest",
-    type: "application/manifest+json; charset=utf-8",
-  },
-  "/icon.svg": { file: "icon.svg", type: "image/svg+xml" },
-  "/icon-192.png": { file: "icon-192.png", type: "image/png" },
-  "/icon-512.png": { file: "icon-512.png", type: "image/png" },
-  "/icon-180.png": { file: "icon-180.png", type: "image/png" },
-  "/favicon.svg": { file: "icon.svg", type: "image/svg+xml" },
+const MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".woff2": "font/woff2",
+  ".txt": "text/plain; charset=utf-8",
 };
 
 function json(
@@ -298,6 +285,37 @@ async function handleKey(req: Request): Promise<Response> {
   return json({ ok: true });
 }
 
+// Raw input for the live pty of one terminal: wheel reports and arrow keys
+// from scrolling a full-screen app, one request per frame.
+async function handleInput(req: Request): Promise<Response> {
+  if (!originAllowed(req)) return json({ error: "forbidden" }, 403);
+  const body = await requestJson(req);
+  if (!body || typeof body !== "object") {
+    return json({ error: "invalid request" }, 400);
+  }
+  const id = "id" in body && typeof body.id === "string" ? body.id : "";
+  const encoded =
+    "data" in body && typeof body.data === "string" ? body.data : "";
+  if (!validId(id)) return json({ error: "invalid terminal id" }, 400);
+  if (!encoded || encoded.length > 4096) {
+    return json({ error: "invalid data" }, 400);
+  }
+  let bytes: Uint8Array;
+  try {
+    bytes = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
+  } catch {
+    return json({ error: "invalid data" }, 400);
+  }
+  if (bytes.length === 0) return json({ error: "empty data" }, 400);
+  const token = tokenFromRequest(req);
+  const target =
+    [...liveStreams].find((live) => live.id === id && live.token === token) ??
+    [...liveStreams].find((live) => live.id === id);
+  if (!target) return json({ error: "not attached" }, 409);
+  if (!target.write(bytes)) return json({ error: "write failed" }, 409);
+  return json({ ok: true });
+}
+
 async function handleOutput(url: URL): Promise<Response> {
   const id = url.searchParams.get("id") || "";
   if (!validId(id)) return json({ error: "invalid terminal id" }, 400);
@@ -311,26 +329,54 @@ async function handleOutput(url: URL): Promise<Response> {
 }
 
 async function serveStatic(pathname: string): Promise<Response> {
-  const entry = STATIC[pathname];
-  if (!entry) {
-    return new Response("Not found", {
-      status: 404,
-      headers: SECURITY_HEADERS,
-    });
+  let relative = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+  if (relative === "favicon.svg") relative = "icon.svg";
+  try {
+    relative = decodeURIComponent(relative);
+  } catch {
+    return new Response("Not found", { status: 404, headers: SECURITY_HEADERS });
   }
-
-  const file = Bun.file(join(PUBLIC_DIR, entry.file));
-  if (!(await file.exists())) {
-    return new Response("Missing build. Run `bun run build` first.", {
-      status: 503,
-      headers: { ...SECURITY_HEADERS, "content-type": "text/plain; charset=utf-8" },
-    });
+  if (
+    !relative ||
+    relative.includes("\0") ||
+    relative.includes("\\") ||
+    relative.split("/").some((part) => part === "..")
+  ) {
+    return new Response("Not found", { status: 404, headers: SECURITY_HEADERS });
   }
-
+  const full = resolve(DIST_DIR, relative);
+  if (full !== DIST_DIR && !full.startsWith(DIST_DIR + sep)) {
+    return new Response("Not found", { status: 404, headers: SECURITY_HEADERS });
+  }
+  const file = Bun.file(full);
+  let exists = await file.exists();
+  if (exists) {
+    try {
+      exists = (await file.stat()).isFile();
+    } catch {
+      exists = false;
+    }
+  }
+  if (!exists) {
+    if (relative === "index.html") {
+      return new Response("Missing build. Run `bun run build` first.", {
+        status: 503,
+        headers: {
+          ...SECURITY_HEADERS,
+          "content-type": "text/plain; charset=utf-8",
+        },
+      });
+    }
+    return new Response("Not found", { status: 404, headers: SECURITY_HEADERS });
+  }
+  const type = MIME[extname(relative).toLowerCase()] ?? "application/octet-stream";
+  const immutable = relative.startsWith("assets/");
   return new Response(file, {
     headers: {
-      "content-type": entry.type,
-      "cache-control": "no-cache",
+      "content-type": type,
+      "cache-control": immutable
+        ? "public, max-age=31536000, immutable"
+        : "no-cache",
       ...SECURITY_HEADERS,
     },
   });
@@ -434,6 +480,15 @@ function handleStream(req: Request, url: URL): Response {
         id,
         token,
         close: cleanup,
+        write: (data) => {
+          if (cleaned) return false;
+          try {
+            terminal.write(data);
+            return true;
+          } catch {
+            return false;
+          }
+        },
       };
       liveStreams.add(live);
 
@@ -508,6 +563,9 @@ const server = Bun.serve({
         }
         if (req.method === "POST" && url.pathname === "/api/key") {
           return await handleKey(req);
+        }
+        if (req.method === "POST" && url.pathname === "/api/input") {
+          return await handleInput(req);
         }
         return json({ error: "not found" }, 404);
       }

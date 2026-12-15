@@ -20,8 +20,6 @@
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/icon-180.png" />
     <link rel="preload" href="/fonts/herdr-mono.woff2" as="font" type="font/woff2" crossorigin />
-    <link rel="stylesheet" href="/xterm.css" />
-    <link rel="stylesheet" href="/style.css?v=10" />
     <title>Herdr</title>
   </head>
   <body>
@@ -211,7 +209,9 @@
         </header>
 
         <div class="term-scroll" id="term-scroll">
+          <div class="term-history" id="term-history" aria-label="Agent history"></div>
           <div class="terminal" id="terminal"></div>
+          <div class="term-vscroll" id="term-vscroll" hidden></div>
         </div>
 
         <div class="keybar" id="keybar" aria-label="Terminal keys">
@@ -335,9 +335,10 @@
       </div>
 
       <div class="toast" id="toast" hidden></div>
+      <pre class="diag" id="diag" hidden></pre>
     </div>
 
     <noscript>Herdr Web needs JavaScript.</noscript>
-    <script src="/app.js?v=10" defer></script>
+    <script type="module" src="/src/client/main.ts"></script>
   </body>
 </html>
