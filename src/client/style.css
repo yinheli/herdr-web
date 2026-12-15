@@ -1021,6 +1021,9 @@ code {
 
 .terminal .xterm-screen {
   background: transparent;
+  /* fillTerminalWidth() stretches the screen to close the sub-cell gap on the
+     right; anchoring at the left edge keeps the leftmost column on screen. */
+  transform-origin: 0 0;
 }
 
 /* Enabled with ?diag: live gesture counters for debugging a phone where
