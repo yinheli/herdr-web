@@ -51,6 +51,9 @@ case "$cmd" in
   send|keys)
     echo '{"ok":true}'
     ;;
+  put)
+    echo '{"bytes":11,"path":"/tmp/one/upload.png"}'
+    ;;
   attach)
     echo "attach-output"
     sleep 2
@@ -392,6 +395,166 @@ describe("terminal input", () => {
       "enter",
       "ctrl+c",
     ]);
+  });
+});
+
+describe("file upload", () => {
+  test("requires a session", async () => {
+    const form = new FormData();
+    form.set("id", "local/one");
+    form.set("file", new File(["hello"], "shot.png"), "shot.png");
+    const res = await fetch(`${base}/api/put`, { method: "POST", body: form });
+    expect(res.status).toBe(401);
+  });
+
+  test("rejects cross-origin posts", async () => {
+    const form = new FormData();
+    form.set("id", "local/one");
+    form.set("file", new File(["hello"], "shot.png"), "shot.png");
+    const res = await fetch(`${base}/api/put`, {
+      method: "POST",
+      body: form,
+      headers: { origin: "http://evil.example:80", cookie },
+    });
+    expect(res.status).toBe(403);
+  });
+
+  test("lands a file beside the terminal and returns its path", async () => {
+    clearHcLog();
+    const form = new FormData();
+    form.set("id", "local/one");
+    form.set("file", new File(["hello image"], "shot.png"), "shot.png");
+    const res = await fetch(`${base}/api/put`, {
+      method: "POST",
+      body: form,
+      headers: { cookie },
+    });
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as { ok: boolean; path: string };
+    expect(data.ok).toBe(true);
+    expect(data.path).toContain("upload.png");
+    const log = hcLog().join("\n");
+    expect(log).toContain("put");
+    expect(log).toContain("--");
+  });
+
+  test("sanitizes hostile file names", async () => {
+    clearHcLog();
+    const form = new FormData();
+    form.set("id", "local/one");
+    form.set(
+      "file",
+      new File(["x"], "../../etc/pass dropper\u4e2d.png"),
+      "../../etc/pass dropper\u4e2d.png",
+    );
+    const res = await fetch(`${base}/api/put`, {
+      method: "POST",
+      body: form,
+      headers: { cookie },
+    });
+    expect(res.status).toBe(200);
+    const log = hcLog().join("\n");
+    expect(log).not.toContain("../");
+    expect(log).toContain("pass dropper中.png");
+  });
+
+  test("validates terminal id and file", async () => {
+    const headers = { cookie };
+    const badId = new FormData();
+    badId.set("id", "bad id/");
+    badId.set("file", new File(["x"], "a.png"), "a.png");
+    expect(
+      (await fetch(`${base}/api/put`, { method: "POST", body: badId, headers }))
+        .status,
+    ).toBe(400);
+
+    const noFile = new FormData();
+    noFile.set("id", "local/one");
+    expect(
+      (
+        await fetch(`${base}/api/put`, { method: "POST", body: noFile, headers })
+      ).status,
+    ).toBe(400);
+  });
+
+  test("rejects oversized files", async () => {
+    const form = new FormData();
+    form.set("id", "local/one");
+    form.set(
+      "file",
+      new File([new Uint8Array(20 * 1024 * 1024 + 1)], "big.bin"),
+      "big.bin",
+    );
+    const res = await fetch(`${base}/api/put`, {
+      method: "POST",
+      body: form,
+      headers: { cookie },
+    });
+    expect(res.status).toBe(400);
+  });
+});
+
+describe("image endpoint", () => {
+  test("serves a real image with content type", async () => {
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    const file = join(dir, "pixel.png");
+    writeFileSync(file, png);
+    const res = await fetch(
+      `${base}/api/image?path=${encodeURIComponent(file)}`,
+      { headers: { cookie } },
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    const body = new Uint8Array(await res.arrayBuffer());
+    expect(body.length).toBe(png.length);
+    expect(body[0]).toBe(0x89);
+  });
+
+  test("expands ~/ paths", async () => {
+    const home = process.env.HOME ?? "";
+    const res = await fetch(
+      `${base}/api/image?path=${encodeURIComponent("~/no-such-image.png")}`,
+      { headers: { cookie } },
+    );
+    expect(res.status).toBe(404);
+    expect(home).toBeTruthy();
+  });
+
+  test("rejects non-images, wrong types, missing files, and unauthenticated", async () => {
+    const textFile = join(dir, "not-image.png");
+    writeFileSync(textFile, "<h1>html</h1>");
+    const headers = { cookie };
+    const sniffed = await fetch(
+      `${base}/api/image?path=${encodeURIComponent(textFile)}`,
+      { headers },
+    );
+    expect(sniffed.status).toBe(415);
+
+    const wrongExt = join(dir, "notes.txt");
+    writeFileSync(wrongExt, "text");
+    expect(
+      (
+        await fetch(`${base}/api/image?path=${encodeURIComponent(wrongExt)}`, {
+          headers,
+        })
+      ).status,
+    ).toBe(415);
+
+    expect(
+      (
+        await fetch(`${base}/api/image?path=${encodeURIComponent(join(dir, "missing.png"))}`, {
+          headers,
+        })
+      ).status,
+    ).toBe(404);
+
+    const unauth = await fetch(
+      `${base}/api/image?path=${encodeURIComponent(textFile)}`,
+    );
+    expect(unauth.status).toBe(401);
   });
 });
 

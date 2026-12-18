@@ -61,7 +61,14 @@ Home Screen. The service worker caches the shell; API calls are always live.
   the terminal.
 - **Composer** — write a reply or command; it is sent as one paste + Enter. It
   uses the phone's native keyboard and IME; there is no app-level autocomplete
-  that could capture secrets.
+  that could capture secrets. The paperclip attaches images or files: they are
+  uploaded with `hc put`, land beside the terminal (on its machine), and the
+  destination path is pasted into the composer so a caption can be added
+  before sending. iOS transcodes HEIC photos to JPEG for web uploads.
+- **Images** — the terminal view renders sixel and iTerm2 inline images
+  (`@xterm/addon-image`). In scrollback history, a line that is just one
+  image path (e.g. a screenshot an agent wrote) renders as a tappable
+  inline image; tapping opens it full-screen.
 - **Terminal** — the exact xterm.js screen, Fit/Zoom, and a key bar
   (Esc, Tab, Ctrl+C, Enter, arrows, y/n). The terminal view is one native
   scroll container, so swiping and wheeling use the browser's own physics.
@@ -124,9 +131,13 @@ or a general command API:
 - `GET /api/terminals` -> `hc ls` plus `hc get` details
 - `GET /api/terminal?id=...` -> one terminal
 - `GET /api/output?id=...&lines=...` -> `hc read` screen/scrollback
+- `GET /api/image?path=...` -> read-only image files: extension allowlist,
+  magic-byte sniffing, 20 MiB cap, `image/*` content type only
 - `GET /api/stream?id=...` -> `hc attach` over SSE (terminal view)
 - `POST /api/send` -> `hc send` (text + Enter)
 - `POST /api/key` -> `hc keys` (named keys)
+- `POST /api/put` -> multipart upload staged to a temp dir, then `hc put`
+  beside the terminal; file names are sanitized, 20 MiB cap
 
 There is no endpoint that calls `terminal.run`, `file.*` or `hc exec`. The
 terminal is xterm.js. Anyone with the password can read and

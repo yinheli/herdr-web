@@ -1,5 +1,6 @@
 import { Terminal } from "@xterm/xterm";
-import { api, AuthError } from "./api";
+import { ImageAddon } from "@xterm/addon-image";
+import { api, apiUpload, AuthError } from "./api";
 import { byId, showToast } from "./dom";
 import { metaLine, statusLabel, terminalTitle } from "./format";
 import type { DetailResponse, ReadResponse, TerminalInfo } from "./types";
@@ -44,11 +45,14 @@ const keybar = byId<HTMLElement>("keybar");
 const termCompose = byId<HTMLFormElement>("term-compose");
 const termInput = byId<HTMLTextAreaElement>("term-input");
 const termSend = byId<HTMLButtonElement>("term-send");
+const termAttach = byId<HTMLButtonElement>("term-attach");
+const termFile = byId<HTMLInputElement>("term-file");
 const zoomOut = byId<HTMLButtonElement>("zoom-out");
 const zoomFit = byId<HTMLButtonElement>("zoom-fit");
 const zoomIn = byId<HTMLButtonElement>("zoom-in");
 const widthToggle = byId<HTMLButtonElement>("width-toggle");
 const jumpLatest = byId<HTMLButtonElement>("jump-latest");
+const keyNew = byId<HTMLButtonElement>("key-new");
 const termHistory = byId<HTMLElement>("term-history");
 const termVScroll = byId<HTMLElement>("term-vscroll");
 
@@ -135,7 +139,61 @@ function autoGrow(input: HTMLTextAreaElement): void {
   input.style.height = `${Math.min(132, input.scrollHeight)}px`;
 }
 
+const PUT_MAX_BYTES = 20 * 1024 * 1024;
+
+function insertComposerText(input: HTMLTextAreaElement, text: string): void {
+  const sep = input.value && !/\s$/.test(input.value) ? " " : "";
+  input.value = (input.value + sep + text).slice(0, 8192);
+  autoGrow(input);
+}
+
+async function uploadOne(id: string, file: File): Promise<string | null> {
+  if (file.size > PUT_MAX_BYTES) {
+    showToast(`${file.name || "file"}: over 20 MiB`, 4000);
+    return null;
+  }
+  const form = new FormData();
+  form.set("id", id);
+  form.set("file", file, file.name);
+  try {
+    const res = await apiUpload<{ ok: true; path: string }>("/api/put", form);
+    showToast("Attached", 1200);
+    return res.path;
+  } catch (error) {
+    if (!(error instanceof AuthError)) {
+      showToast(
+        error instanceof Error ? error.message : "Upload failed",
+        4000,
+      );
+    }
+    return null;
+  }
+}
+
+// Upload picks, then paste the landed path into the composer so the user
+// can add a caption and send it in one message the agent can act on.
+async function uploadFiles(
+  files: FileList,
+  input: HTMLTextAreaElement,
+): Promise<void> {
+  const id = currentTerminalId;
+  if (!id || !files.length) return;
+  termAttach.disabled = true;
+  termAttach.setAttribute("aria-busy", "true");
+  try {
+    for (const file of [...files]) {
+      const path = await uploadOne(id, file);
+      if (path) insertComposerText(input, path);
+    }
+  } finally {
+    termAttach.disabled = false;
+    termAttach.setAttribute("aria-busy", "false");
+    if (!document.hidden) input.focus();
+  }
+}
+
 let terminal: Terminal | null = null;
+let imageAddon: ImageAddon | null = null;
 let stream: EventSource | null = null;
 let termInfo: TerminalInfo | null = null;
 let termRetries = 0;
@@ -400,6 +458,7 @@ function closeTerminal(): void {
   scrollSubscription = null;
   writeSubscription?.dispose();
   writeSubscription = null;
+  imageAddon = null;
   terminal?.dispose();
   terminal = null;
   terminalEl.replaceChildren();
@@ -510,10 +569,22 @@ function currentFitZoom(): number {
 function activeMouseEncoding(): string {
   const core = (
     terminal as unknown as {
-      _core?: { coreMouseService?: { activeEncoding?: string } };
+      _core?: {
+        coreMouseService?: { activeEncoding?: string };
+        mouseStateService?: { activeEncoding?: string };
+        _inputHandler?: {
+          _mouseStateService?: { activeEncoding?: string };
+        };
+      };
     }
   )._core;
-  return core?.coreMouseService?.activeEncoding ?? "DEFAULT";
+  // xterm 6.1 renamed the internal mouse service; accept both shapes.
+  return (
+    core?.mouseStateService?.activeEncoding ??
+    core?.coreMouseService?.activeEncoding ??
+    core?._inputHandler?._mouseStateService?.activeEncoding ??
+    "DEFAULT"
+  );
 }
 
 function wheelReport(up: boolean, x: number, y: number): string {
@@ -810,6 +881,7 @@ function initTerminal(cols: number, rows: number): void {
   scrollSubscription = null;
   writeSubscription?.dispose();
   writeSubscription = null;
+  imageAddon = null;
   terminal?.dispose();
   terminalEl.replaceChildren();
   screenEl = null;
@@ -845,6 +917,9 @@ function initTerminal(cols: number, rows: number): void {
   });
 
   terminal.open(terminalEl);
+  // Render sixel and iTerm2 inline images (imgcat) that agents emit.
+  imageAddon = new ImageAddon();
+  terminal.loadAddon(imageAddon);
   screenEl = terminalEl.querySelector<HTMLElement>(".xterm-screen");
   invalidateTerminalMetrics();
   scrollSubscription = terminal.onScroll(() => {
@@ -990,37 +1065,67 @@ function rebuildHistoryDom(): void {
   historyChunk = null;
   historyChunkLines = 0;
   if (!transcript.length) return;
-  for (let index = 0; index < transcript.length; index += HISTORY_CHUNK_LINES) {
-    const pre = document.createElement("pre");
-    pre.className = "term-history-chunk";
-    pre.textContent =
-      transcript.slice(index, index + HISTORY_CHUNK_LINES).join("\n") + "\n";
-    termHistory.append(pre);
-    historyChunk = pre;
-    historyChunkLines = Math.min(
-      HISTORY_CHUNK_LINES,
-      transcript.length - index,
-    );
-  }
+  appendHistoryLines(transcript);
+}
+
+// A line that is just one image path, optionally quoted, renders as an
+// inline image instead of plain text.
+const IMAGE_LINE_RE =
+  /^["']?((?:~\/|\/|\.\.?\/)\S{1,500}?\.(?:png|jpe?g|gif|webp|bmp))["']?$/i;
+
+function imagePathFromLine(line: string): string | null {
+  const match = IMAGE_LINE_RE.exec(line);
+  return match ? match[1] : null;
+}
+
+function makeImageEl(path: string): HTMLElement {
+  const wrap = document.createElement("div");
+  wrap.className = "term-image";
+  const img = document.createElement("img");
+  img.loading = "lazy";
+  img.alt = path;
+  img.src = `/api/image?path=${encodeURIComponent(path)}`;
+  img.addEventListener("click", () => {
+    const overlay = document.createElement("div");
+    overlay.className = "image-overlay";
+    const full = document.createElement("img");
+    full.src = img.src;
+    full.alt = path;
+    overlay.append(full);
+    overlay.addEventListener("click", () => overlay.remove());
+    document.body.append(overlay);
+  });
+  wrap.append(img);
+  return wrap;
 }
 
 function appendHistoryLines(lines: string[]): void {
-  let index = 0;
-  while (index < lines.length) {
+  const buf: string[] = [];
+  const flush = (): void => {
+    if (!buf.length) return;
     if (!historyChunk || historyChunkLines >= HISTORY_CHUNK_LINES) {
       historyChunk = document.createElement("pre");
       historyChunk.className = "term-history-chunk";
       termHistory.append(historyChunk);
       historyChunkLines = 0;
     }
-    const room = HISTORY_CHUNK_LINES - historyChunkLines;
-    const take = Math.min(room, lines.length - index);
-    const slice = lines.slice(index, index + take);
-    historyChunk.textContent =
-      (historyChunk.textContent ?? "") + slice.join("\n") + "\n";
-    historyChunkLines += take;
-    index += take;
+    historyChunk.textContent = (historyChunk.textContent ?? "") + buf.join("\n") + "\n";
+    historyChunkLines += buf.length;
+    buf.length = 0;
+  };
+  for (const line of lines) {
+    const path = imagePathFromLine(line);
+    if (!path) {
+      buf.push(line);
+      continue;
+    }
+    flush();
+    termHistory.append(makeImageEl(path));
+    // Start a fresh chunk so later text keeps DOM order after the image.
+    historyChunk = null;
+    historyChunkLines = 0;
   }
+  flush();
 }
 
 function renderPendingHistory(force = false): void {
@@ -1158,6 +1263,14 @@ function wireComposer(
       form.requestSubmit();
     }
   });
+  termAttach.addEventListener("click", () => {
+    if (!termAttach.disabled) termFile.click();
+  });
+  termFile.addEventListener("change", () => {
+    const files = termFile.files;
+    termFile.value = "";
+    if (files && files.length) void uploadFiles(files, input);
+  });
 }
 
 
@@ -1229,6 +1342,26 @@ function wireTerminalEvents(): void {
       updateJumpButton();
     }
   };
+  // Keep xterm's own document-level touch gestures from swallowing swipes on
+  // the live screen; they call preventDefault on touchstart/touchmove when
+  // mouse tracking is on, which stops the browser from scrolling this view.
+  // Native scrolling and long-press selection still see the touches.
+  for (const type of [
+    "touchstart",
+    "touchmove",
+    "touchend",
+    "touchcancel",
+  ] as const) {
+    termScroll.addEventListener(
+      type,
+      (event) => {
+        if (event.target instanceof Node && terminalEl.contains(event.target)) {
+          event.stopPropagation();
+        }
+      },
+      { capture: true, passive: true },
+    );
+  }
   termScroll.addEventListener(
     "touchstart",
     () => {
@@ -1270,6 +1403,12 @@ function wireTerminalEvents(): void {
     if (terminal) applyZoom(currentFitZoom());
   });
   widthToggle.addEventListener("click", switchWidthMode);
+
+  keyNew.addEventListener("click", () => {
+    const id = currentTerminalId;
+    if (!id) return;
+    void sendText(id, "/new");
+  });
 
 
   window.addEventListener("resize", () => {

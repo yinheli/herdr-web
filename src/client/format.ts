@@ -19,7 +19,7 @@ export function cleanTitle(title: string): string {
     .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, "")
     .replace(/\s{2,}/g, " ")
     .trim()
-    .replace(/^[π>›»\s]+/u, "")
+    .replace(/^(?:[π>›»]\s*[-–—·:|]?\s*)+/u, "")
     .trim();
 }
 
@@ -38,11 +38,17 @@ export function metaLine(info: TerminalInfo): string {
 }
 
 export function terminalTitle(info: TerminalInfo): string {
-  return (
-    cleanTitle(info.title) ||
-    basename(info.cwd) ||
-    info.agent ||
-    info.id ||
-    "Agent"
-  );
+  const dir = basename(info.cwd);
+  let title = cleanTitle(info.title);
+  // Pi titles are `π - <workspace>` or `π - <session> - <workspace>`. The
+  // workspace alone only repeats the meta line; prefer the session name.
+  if (
+    title &&
+    dir &&
+    (info.agent === "pi" || info.title.trim().startsWith("π")) &&
+    title.endsWith(` - ${dir}`)
+  ) {
+    title = title.slice(0, -(dir.length + 3)).trim();
+  }
+  return title || dir || info.agent || info.id || "Agent";
 }

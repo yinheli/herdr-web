@@ -19,7 +19,21 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers,
     credentials: "same-origin",
   });
+  return await apiResponse<T>(response);
+}
 
+// Upload form data: the browser sets the multipart boundary, so no explicit
+// content-type header here.
+export async function apiUpload<T>(path: string, form: FormData): Promise<T> {
+  const response = await fetch(path, {
+    method: "POST",
+    body: form,
+    credentials: "same-origin",
+  });
+  return await apiResponse<T>(response);
+}
+
+async function apiResponse<T>(response: Response): Promise<T> {
   if (response.status === 401) {
     onUnauthorized?.();
     throw new AuthError("unauthorized");

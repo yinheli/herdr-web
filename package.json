@@ -13,7 +13,8 @@
     "smoke": "bun run scripts/smoke.ts"
   },
   "dependencies": {
-    "@xterm/xterm": "^6.0.0"
+    "@xterm/addon-image": "^0.10.0-beta.335",
+    "@xterm/xterm": "^6.1.0-beta.340"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",

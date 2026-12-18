@@ -1,5 +1,7 @@
-import { networkInterfaces } from "node:os";
-import { extname, resolve, sep } from "node:path";
+import { mkdtempSync, rmSync } from "node:fs";
+import { open as fsOpen, stat } from "node:fs/promises";
+import { networkInterfaces, homedir, tmpdir } from "node:os";
+import { extname, join, resolve, sep } from "node:path";
 import {
   checkPassword,
   clearFailures,
@@ -19,6 +21,7 @@ import {
   getList,
   hcBin,
   hcEnv,
+  hcJson,
   hcText,
   HcError,
   mergeTerminal,
@@ -37,6 +40,21 @@ const SECURE_COOKIES =
 const ALLOWED_ORIGIN = process.env.HERDR_WEB_ALLOWED_ORIGIN || "";
 const TRUST_PROXY = process.env.HERDR_WEB_TRUST_PROXY === "1";
 const DIST_DIR = resolve(import.meta.dir, "..", "dist");
+
+// Attachments: one uploaded file lands beside a terminal via hc put.
+const PUT_MAX_BYTES = 20 * 1024 * 1024;
+
+// Read-only inline images from terminal output: extension allowlist, magic
+// bytes, and a size cap; nothing else is exposed.
+const IMAGE_MAX_BYTES = 20 * 1024 * 1024;
+const IMAGE_TYPES: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  bmp: "image/bmp",
+};
 
 if (Boolean(TLS_CERT) !== Boolean(TLS_KEY)) {
   console.error("Set both TLS_CERT and TLS_KEY, or neither.");
@@ -72,7 +90,7 @@ const SECURITY_HEADERS: Record<string, string> = {
   "permissions-policy": "camera=(), microphone=(), geolocation=()",
   "content-security-policy": [
     "default-src 'self'",
-    "script-src 'self'",
+    "script-src 'self' 'wasm-unsafe-eval'",
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data:",
     "font-src 'self' data:",
@@ -283,6 +301,128 @@ async function handleKey(req: Request): Promise<Response> {
 
   await hcText(["keys", "--json", "--", id, ...keys], 5000);
   return json({ ok: true });
+}
+
+// Keep the file's visible name so photo.jpg stays photo.jpg at the
+// destination; hc put keeps it and renames on collision.
+function sanitizeFileName(raw: string): string {
+  let name = raw.split(/[\\/]/).pop() ?? "";
+  name = name.replace(/[\u0000-\u001f]/g, "");
+  name = name.replace(/[^\p{L}\p{N}_. -]/gu, "_");
+  name = name.replace(/_{2,}/g, "_").replace(/ {2,}/g, " ").trim();
+  if (name.length > 80) {
+    const dot = name.lastIndexOf(".");
+    const ext = dot > 0 ? name.slice(dot, dot + 12) : "";
+    name = name.slice(0, 80 - ext.length).trimEnd() + ext;
+  }
+  if (!name || name === "." || name === "..") name = "upload";
+  return name;
+}
+
+// Upload one file and hand it to hc put, which lands it beside the
+// terminal (on that terminal's machine) and prints where it went.
+async function handlePut(req: Request): Promise<Response> {
+  if (!originAllowed(req)) return json({ error: "forbidden" }, 403);
+  let form: FormData;
+  try {
+    form = await req.formData();
+  } catch {
+    return json({ error: "invalid upload" }, 400);
+  }
+  const id = form.get("id");
+  if (typeof id !== "string" || !validId(id)) {
+    return json({ error: "invalid terminal id" }, 400);
+  }
+  const file = form.get("file");
+  if (!(file instanceof File)) return json({ error: "missing file" }, 400);
+  if (file.size < 1 || file.size > PUT_MAX_BYTES) {
+    return json({ error: "file size must be between 1 byte and 20 MiB" }, 400);
+  }
+
+  // Stage under the original name in a private temp dir so the destination
+  // keeps it and concurrent uploads never share a path.
+  const staging = mkdtempSync(join(tmpdir(), "herdr-web-put-"));
+  try {
+    const name = sanitizeFileName(file.name || "upload");
+    const staged = join(staging, name);
+    await Bun.write(staged, file);
+    const result = await hcJson<{ bytes: number; path: string }>(
+      ["put", "--json", "--", id, staged],
+      60000,
+    );
+    return json({ ok: true, path: result.path, bytes: result.bytes });
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+}
+
+function imageMagic(buf: Buffer, ext: string): boolean {
+  switch (ext) {
+    case "png":
+      return buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    case "jpg":
+    case "jpeg":
+      return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    case "gif":
+      return buf.subarray(0, 6).toString("latin1").startsWith("GIF8");
+    case "webp":
+      return (
+        buf.subarray(0, 4).toString("latin1") === "RIFF" &&
+        buf.subarray(8, 12).toString("latin1") === "WEBP"
+      );
+    case "bmp":
+      return buf[0] === 0x42 && buf[1] === 0x4d;
+    default:
+      return false;
+  }
+}
+
+// Serve one image file for inline rendering in terminal history. Images only,
+// verified by magic bytes; the password already grants full shell access, so
+// this adds no new privilege, just a safe content type.
+async function handleImage(url: URL): Promise<Response> {
+  const raw = url.searchParams.get("path") || "";
+  if (!raw || raw.length > 1024 || raw.includes("\0")) {
+    return json({ error: "invalid path" }, 400);
+  }
+  const ext = extname(raw).slice(1).toLowerCase();
+  const type = IMAGE_TYPES[ext];
+  if (!type) return json({ error: "not an image path" }, 415);
+
+  const path = resolve(
+    raw.startsWith("~/") ? join(homedir(), raw.slice(2)) : raw,
+  );
+  let info;
+  try {
+    info = await stat(path);
+  } catch {
+    return json({ error: "not found" }, 404);
+  }
+  if (!info.isFile()) return json({ error: "not found" }, 404);
+  if (info.size > IMAGE_MAX_BYTES) {
+    return json({ error: "image too large" }, 413);
+  }
+
+  const handle = await fsOpen(path, "r");
+  try {
+    const buf = Buffer.alloc(12);
+    await handle.read(buf, 0, 12, 0);
+    if (!imageMagic(buf, ext)) {
+      return json({ error: "file is not an image" }, 415);
+    }
+  } finally {
+    await handle.close();
+  }
+
+  const name = path.split("/").pop() ?? "image";
+  return new Response(Bun.file(path), {
+    headers: {
+      ...SECURITY_HEADERS,
+      "content-type": type,
+      "content-disposition": `inline; filename*=UTF-8''${encodeURIComponent(name)}`,
+      "cache-control": "private, max-age=60",
+    },
+  });
 }
 
 // Raw input for the live pty of one terminal: wheel reports and arrow keys
@@ -525,7 +665,7 @@ const server = Bun.serve({
   port: PORT,
   tls,
   idleTimeout: 0,
-  maxRequestBodySize: 64 * 1024,
+  maxRequestBodySize: 32 * 1024 * 1024,
   async fetch(req, server) {
     const url = new URL(req.url);
 
@@ -555,6 +695,9 @@ const server = Bun.serve({
         if (req.method === "GET" && url.pathname === "/api/output") {
           return await handleOutput(url);
         }
+        if (req.method === "GET" && url.pathname === "/api/image") {
+          return await handleImage(url);
+        }
         if (req.method === "GET" && url.pathname === "/api/stream") {
           return handleStream(req, url);
         }
@@ -566,6 +709,9 @@ const server = Bun.serve({
         }
         if (req.method === "POST" && url.pathname === "/api/input") {
           return await handleInput(req);
+        }
+        if (req.method === "POST" && url.pathname === "/api/put") {
+          return await handlePut(req);
         }
         return json({ error: "not found" }, 404);
       }
